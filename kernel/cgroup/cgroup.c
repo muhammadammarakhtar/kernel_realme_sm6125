@@ -1798,6 +1798,9 @@ static int parse_cgroup_root_flags(char *data, unsigned int *root_flags)
 		} else if(!strcmp(token, "memory_localevents")) {
 			*root_flags |= CGRP_ROOT_MEMORY_LOCAL_EVENTS;
 			continue;
+		} else if (!strcmp(token, "memory_recursiveprot") || !strcmp(token, "favordynmods")) {
+			/* Accepted for Android 17 QPR2+ (26Q4+) cgroup2 mount compatibility on Linux 4.14 */
+			continue;
 		}
 
 		pr_err("cgroup2: unknown option \"%s\"\n", token);
