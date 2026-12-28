@@ -18,6 +18,7 @@
 #include <linux/interrupt.h>
 #include <linux/kernel.h>
 #include <linux/ktime.h>
+#include <linux/math64.h>
 #include <linux/module.h>
 #include <linux/of.h>
 #include <linux/of_irq.h>
@@ -1245,6 +1246,8 @@ static void process_udata_work(struct work_struct *work)
 	vote(chip->awake_votable, UDATA_READY_VOTER, false, 0);
 }
 
+static void qg_standalone_poll_soc(struct qpnp_qg *chip);
+
 #define MAX_FIFO_DELTA_PERCENT		10
 static irqreturn_t qg_fifo_update_done_handler(int irq, void *data)
 {
@@ -1313,10 +1316,15 @@ static irqreturn_t qg_fifo_update_done_handler(int irq, void *data)
 	wake_up_interruptible(&chip->qg_wait_q);
 
 	/* vote to stay awake until userspace reads data */
-	vote(chip->awake_votable, FIFO_DONE_VOTER, true, 0);
+	if (chip->qg_device_open)
+		vote(chip->awake_votable, FIFO_DONE_VOTER, true, 0);
+	else
+		vote(chip->awake_votable, FIFO_DONE_VOTER, false, 0);
 
 done:
 	mutex_unlock(&chip->data_lock);
+	if (!chip->qg_device_open)
+		qg_standalone_poll_soc(chip);
 	return IRQ_HANDLED;
 }
 
@@ -1724,6 +1732,135 @@ static const char *qg_get_battery_type(struct qpnp_qg *chip)
 	return DEFAULT_BATT_TYPE;
 }
 
+static DEFINE_MUTEX(qg_standalone_lock);
+
+/*
+ * When userspace QG daemon (/vendor/bin/hvdcp_opti) is not holding /dev/qg open
+ * (e.g. inside PixelOS Recovery), integrate live PMI632 QG current (ibat_ua) and
+ * cross-anchor against IR-compensated battery-profile OCV so battery percentage
+ * climbs and drops live in real time without ever needing to reboot Recovery.
+ */
+static void qg_standalone_poll_soc(struct qpnp_qg *chip)
+{
+	static ktime_t last_poll_kt;
+	static s64 rem_uams;
+	ktime_t now_kt;
+	s64 dt_ms, unit_uams, step_raw;
+	int rc, ibat_ua = 0, vbat_uv = 0, batt_temp = 250;
+	u32 nom_cap_uah = 0, ocv_soc = 0, full_soc = 99, cutoff_soc = 3, rbat_mohm = 200;
+	int ocv_est_uv, ocv_scaled, ocv_raw, cur_raw, new_msoc;
+	bool msoc_changed = false, charging;
+
+	if (!chip || chip->qg_device_open || chip->battery_missing ||
+	    !chip->profile_loaded || !chip->soc_reporting_ready ||
+	    is_debug_batt_id(chip))
+		return;
+
+	if (!mutex_trylock(&qg_standalone_lock))
+		return;
+
+	now_kt = ktime_get_boottime();
+	if (ktime_to_ms(last_poll_kt) == 0) {
+		last_poll_kt = now_kt;
+		rem_uams = 0;
+		mutex_unlock(&qg_standalone_lock);
+		return;
+	}
+
+	dt_ms = ktime_ms_delta(now_kt, last_poll_kt);
+	if (dt_ms < 2000) {
+		mutex_unlock(&qg_standalone_lock);
+		return;
+	}
+	last_poll_kt = now_kt;
+	if (dt_ms > 30000)
+		dt_ms = 30000;
+
+	if (qg_get_battery_current(chip, &ibat_ua) < 0 ||
+	    qg_get_battery_voltage(chip, &vbat_uv) < 0) {
+		mutex_unlock(&qg_standalone_lock);
+		return;
+	}
+	if (qg_get_battery_temp(chip, &batt_temp) < 0)
+		batt_temp = 250;
+
+	charging = (ibat_ua < 0);
+	rc = qg_get_nominal_capacity(&nom_cap_uah, batt_temp, charging);
+	if (rc < 0 || nom_cap_uah < 1000000)
+		nom_cap_uah = 3481000;
+
+	/*
+	 * 100.00% = 10000 raw SOC units = nom_cap_uah * 3600 * 1000 uA*ms.
+	 * 1 raw SOC unit (0.01%) = nom_cap_uah * 360 uA*ms.
+	 * Negative ibat_ua means charging current flowing into the battery.
+	 */
+	unit_uams = (s64)nom_cap_uah * 360LL;
+	rem_uams += (s64)(-ibat_ua) * dt_ms;
+	step_raw = div64_s64(rem_uams, unit_uams);
+	rem_uams -= step_raw * unit_uams;
+
+	if (qg_sdam_read(SDAM_RBAT_MOHM, &rbat_mohm) < 0 ||
+	    rbat_mohm < 50 || rbat_mohm > 1000)
+		rbat_mohm = 200;
+
+	ocv_est_uv = vbat_uv + (int)div_s64((s64)ibat_ua * (s64)rbat_mohm, 1000);
+	ocv_est_uv = CAP(QG_MIN_OCV_UV, QG_MAX_OCV_UV, ocv_est_uv);
+
+	mutex_lock(&chip->soc_lock);
+	cur_raw = chip->sys_soc;
+	if (cur_raw < 0 || cur_raw > 10000)
+		cur_raw = CAP(0, 100, chip->msoc) * 100;
+
+	cur_raw += (int)step_raw;
+
+	if (lookup_soc_ocv(&ocv_soc, ocv_est_uv, batt_temp, charging) == 0) {
+		if (lookup_soc_ocv(&full_soc, chip->bp.float_volt_uv,
+				   batt_temp, true) < 0)
+			full_soc = 99;
+		full_soc = CAP(50, 99, full_soc);
+		if (lookup_soc_ocv(&cutoff_soc,
+				   chip->dt.vbatt_cutoff_mv * 1000,
+				   batt_temp, false) < 0)
+			cutoff_soc = 3;
+		if (full_soc > cutoff_soc && ocv_soc > cutoff_soc)
+			ocv_scaled = DIV_ROUND_UP((ocv_soc - cutoff_soc) * 100,
+						  (full_soc - cutoff_soc));
+		else
+			ocv_scaled = (int)ocv_soc;
+		ocv_raw = CAP(0, 10000, ocv_scaled * 100);
+
+		if (charging && ocv_raw > cur_raw + 150)
+			cur_raw += min_t(int, 8, (ocv_raw - cur_raw) / 64);
+		else if (!charging && ibat_ua > 20000 && ocv_raw + 150 < cur_raw)
+			cur_raw -= min_t(int, 8, (cur_raw - ocv_raw) / 64);
+	}
+
+	cur_raw = CAP(0, 10000, cur_raw);
+	chip->sys_soc = cur_raw;
+	chip->cc_soc = cur_raw;
+	new_msoc = CAP(0, 100, DIV_ROUND_CLOSEST(cur_raw, 100));
+	if (new_msoc != chip->msoc) {
+		chip->msoc = new_msoc;
+		chip->catch_up_soc = new_msoc;
+		if (chip->maint_soc > 0)
+			chip->maint_soc = new_msoc;
+		msoc_changed = true;
+	}
+	mutex_unlock(&chip->soc_lock);
+
+	if (msoc_changed) {
+		chip->sdam_data[SDAM_SOC] = new_msoc;
+		chip->sdam_data[SDAM_OCV_UV] = ocv_est_uv;
+		chip->sdam_data[SDAM_VALID] = 1;
+		qg_write_monotonic_soc(chip, new_msoc);
+		qg_store_soc_params(chip);
+	}
+	mutex_unlock(&qg_standalone_lock);
+
+	if (msoc_changed && chip->qg_psy)
+		power_supply_changed(chip->qg_psy);
+}
+
 #define DEBUG_BATT_SOC		67
 #define BATT_MISSING_SOC	50
 #define EMPTY_SOC		0
@@ -1739,6 +1876,8 @@ static int qg_get_battery_capacity(struct qpnp_qg *chip, int *soc)
 		*soc = BATT_MISSING_SOC;
 		return 0;
 	}
+
+	qg_standalone_poll_soc(chip);
 
 	if (chip->charge_full) {
 		*soc = FULL_SOC;
@@ -1758,6 +1897,7 @@ static int qg_get_battery_capacity(struct qpnp_qg *chip, int *soc)
 
 static int qg_get_battery_capacity_real(struct qpnp_qg *chip, int *soc)
 {
+	qg_standalone_poll_soc(chip);
 	mutex_lock(&chip->soc_lock);
 	*soc = chip->msoc;
 	mutex_unlock(&chip->soc_lock);
@@ -2151,6 +2291,7 @@ static int qg_psy_get_property(struct power_supply *psy,
 		rc = qg_get_battery_capacity(chip, &pval->intval);
 		break;
 	case POWER_SUPPLY_PROP_CAPACITY_RAW:
+		qg_standalone_poll_soc(chip);
 		pval->intval = chip->sys_soc;
 		break;
 	case POWER_SUPPLY_PROP_REAL_CAPACITY:

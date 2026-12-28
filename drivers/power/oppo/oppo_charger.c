@@ -4279,6 +4279,25 @@ static void oppo_chg_update_ui_soc(struct oppo_chg_chip *chip)
         bool vbatt_too_low = false;
         vbatt_lowerthan_3300mv = false;
 
+        if (chip->boot_mode == MSM_BOOT_MODE__RECOVERY ||
+            get_boot_mode() == MSM_BOOT_MODE__RECOVERY) {
+                if (chip->soc >= 0 && chip->soc <= 100)
+                        chip->ui_soc = chip->soc;
+                if (chip->charger_exist && chip->batt_exist) {
+                        chip->prop_status = (chip->ui_soc >= 100 && chip->batt_full)
+                                ? POWER_SUPPLY_STATUS_FULL
+                                : POWER_SUPPLY_STATUS_CHARGING;
+                } else {
+                        chip->prop_status = POWER_SUPPLY_STATUS_DISCHARGING;
+                }
+                if (chip->ui_soc != ui_soc_pre) {
+                        ui_soc_pre = chip->ui_soc;
+                        if (chip->chg_ops && chip->chg_ops->set_rtc_soc)
+                                chip->chg_ops->set_rtc_soc(chip->ui_soc);
+                }
+                return;
+        }
+
         if (chip->ui_soc == 100) {
                 soc_down_limit = SOC_SYNC_DOWN_RATE_300S;
         } else if (chip->ui_soc >= 95) {

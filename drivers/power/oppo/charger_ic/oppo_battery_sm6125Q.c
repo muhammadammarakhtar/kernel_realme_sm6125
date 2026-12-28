@@ -10454,6 +10454,13 @@ static int smb5_batt_get_prop(struct power_supply *psy,
 #ifdef CONFIG_VENDOR_EDIT
 /* Jianchao.Shi@BSP.CHG.Basic, 2016/12/26, sjc Modify for charging*/
                 if (g_oppo_chip) {
+                        if (get_boot_mode() == MSM_BOOT_MODE__RECOVERY) {
+                                int live_soc = oppo_gauge_get_batt_soc();
+                                if (live_soc >= 0 && live_soc <= 100) {
+                                        g_oppo_chip->soc = live_soc;
+                                        g_oppo_chip->ui_soc = live_soc;
+                                }
+                        }
                         val->intval = g_oppo_chip->ui_soc;
                 } else {
                         rc = smblib_get_prop_batt_capacity(chg, val);
